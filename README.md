@@ -356,6 +356,11 @@ picture (no text layer at all) is read whole with Tesseract's automatic
 segmentation. With fewer than three words read at 30 % confidence or more
 the page stays as it is; otherwise every word read is kept, the unsure ones
 too (`PdfPageInfo.ocrWholePage` gives the count).
+On undecodable pages, one or two words suffice if one scores at least 90%.
+OCR must reproduce all visible, readable native text at its original position.
+It must also cover visible glyphs the font cannot decode. DocCloak retries
+missed regions once and keeps the page blocked if any remain uncovered.
+Recovered pages are exported as searchable scans even without edits.
 A page read this way is handled as a scan with an OCR layer, so a file can
 mix vector text pages, OCR scans and pictures, each redacted its own way. Text
 pages with images get the same coverage check, with the page's own glyphs
@@ -459,10 +464,9 @@ vector page it replaces (300 dpi for text pages).
 
 **Refusals.** Encrypted files (`'encrypted'`, pass `password`), files over
 50 MB or 500 pages (`'too-large'`), non-PDF bytes (`'invalid-package'`).
-Scanned pages without a text layer (no OCR, and none the host's OCR could
-read) and text no decoder can read are reported in `unredactable` (`'scanned-page'`, `'undecodable-text'`) and gate
-the export behind `allowUnredactable`, like Office packages; with it they
-are exported as they are. A file whose pages hold no text at all reads as
+Pages that remain unreadable after any available OCR are listed in
+`unredactable` (`'scanned-page'` or `'undecodable-text'`). Exporting them
+as they are requires `allowUnredactable`. A file whose pages hold no text at all reads as
 `empty`.
 
 ## What is removed or normalised in Office packages

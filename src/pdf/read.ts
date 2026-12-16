@@ -7,14 +7,14 @@
  * a stale extraction can never be applied to different bytes.
  */
 
-import { DEFAULT_MAX_BYTES, extractPdf } from './extract.ts';
+import { DEFAULT_MAX_BYTES, extractPdf, hasGarbage, type PageRecord } from './extract.ts';
 import { UnsupportedDocumentError } from '../dom/errors.ts';
-import { openWithOracle } from './oracle.ts';
-import { findTextWithoutOcr, ocrGlyphBoxes } from './coverage.ts';
+import { normalizeForCompare, openWithOracle } from './oracle.ts';
+import { findTextWithoutOcr, missingGlyphLines, ocrGlyphBoxes } from './coverage.ts';
 import { applyPdfEdits } from './edits.ts';
-import type { ExtraOcrPage, ExtraOcrWord, GlyphRun, PdfAssetPaths, PdfEdits, PdfPageInfo, PdfReadOptions, RemovedPart } from './types.ts';
+import type { ExtraOcrPage, ExtraOcrWord, GlyphRun, PdfAssetPaths, PdfEdits, PdfPageInfo, PdfReadOptions, RecognizedLine, RemovedPart } from './types.ts';
 import type { OracleDocument } from './oracle.ts';
-import type { MissingLine } from './coverage.ts';
+import type { MissingLine, PxBox } from './coverage.ts';
 import type { UnredactablePart } from '../dom/errors.ts';
 
 export interface PdfExtraction {
@@ -85,11 +85,11 @@ export async function readPdf(input: PdfInput, options: PdfReadOptions = {}): Pr
     const readPages = new Map<number, ExtraOcrPage>();
     const ocrImagePages = options.ocrImagePages !== false && !!options.recognizeText;
     const checkCoverage = options.checkOcrCoverage !== false;
-    // Each page by what it holds: a picture without any text layer is read whole; a scan with an OCR
-    // layer and a text page with images are checked for text their layer does not have, and that is
-    // read. Words a layer already has are never added twice.
-    const wholePages = res.pages.filter((p) => p.imageOnly && !p.ocrText && ocrImagePages).map((p) => p.index);
-    const checked = res.pages.filter((p) => checkCoverage && (p.ocrText || (p.hasImages && !p.imageOnly))).map((p) => p.index);
+    const pages = res.model.pages.filter((p) => !p.hostile);
+    const needsWholePage = (p: PageRecord) => p.ocrFallback === 'needed' || (p.info.imageOnly && !p.info.ocrText);
+    const wholePages = pages.filter((p) => ocrImagePages && needsWholePage(p)).map((p) => p.index);
+    const hasImageText = (p: PageRecord) => p.info.ocrText || (p.info.hasImages && !p.info.imageOnly);
+    const checked = pages.filter((p) => checkCoverage && !wholePages.includes(p.index) && hasImageText(p)).map((p) => p.index);
     const total = wholePages.length + (options.recognizeText ? checked.length : 0);
     let done = 0;
     const progress = (): void => options.onOcrProgress?.(done, total);
@@ -97,17 +97,20 @@ export async function readPdf(input: PdfInput, options: PdfReadOptions = {}): Pr
     const wholeRead = new Map<number, number>();
     const readWhole = async (index: number): Promise<void> => {
       try {
-        const read = await readText(oracle, res.runs, index, null, 0, options);
+        const read = await readText(oracle, res.runs, res.model.pages[index], null, 0, options);
         const words = read ? read.lines.reduce((n, l) => n + l.length, 0) : 0;
         wholeRead.set(index, words);
         if (read && words > 0) readPages.set(index, { ...read, whole: true });
       } catch {
-        // No canvas in this host, or the host OCR failed: the page stays a picture the card lists.
+        // No canvas in this host, or the host OCR failed: the page stays unredactable.
       }
       done++;
       progress();
+      // An undecodable page the OCR could not replace stays as it was read: its images are still checked.
+      const record = res.model.pages[index];
+      if (record.ocrFallback && !readPages.has(index) && checkCoverage && hasImageText(record)) await check(index, false);
     };
-    const check = async (index: number): Promise<void> => {
+    const check = async (index: number, counted = true): Promise<void> => {
       const page = res.pages[index];
       try {
         const rendered = await oracle.render(index, COVERAGE_DPI / 72, options.canvasFactory);
@@ -118,7 +121,7 @@ export async function readPdf(input: PdfInput, options: PdfReadOptions = {}): Pr
         if (lines.length > 0) {
           missing.set(index, lines.length);
           if (options.recognizeText) {
-            const read = await readText(oracle, res.runs, index, lines, emPx, options, allText);
+            const read = await readText(oracle, res.runs, res.model.pages[index], lines, emPx, options, allText);
             if (read && read.lines.length > 0) readPages.set(index, read);
           }
         }
@@ -126,7 +129,7 @@ export async function readPdf(input: PdfInput, options: PdfReadOptions = {}): Pr
         // No canvas in this host (Node without a factory), or the host OCR failed: the page keeps
         // what its own layer has.
       }
-      if (options.recognizeText) {
+      if (options.recognizeText && counted) {
         done++;
         progress();
       }
@@ -223,36 +226,74 @@ function similarity(a: string, b: string): number {
 const MIN_WHOLE_PAGE_CONFIDENCE = 30;
 /** A page read whole counts as text when it gives at least this many such words of two or more letters or digits. */
 const MIN_WHOLE_PAGE_WORDS = 3;
+const MIN_SHORT_TEXT_CONFIDENCE = 90;
+/** Allow for the difference between OCR ink boxes and PDF glyph origins, relative to font size. */
+const OCR_POSITION_TOLERANCE_EM = 0.6;
+
+/** A readable native run must still be present at the same place. Finding the name elsewhere is not enough. */
+function coversNativeText(runs: GlyphRun[], lines: ExtraOcrWord[][]): boolean {
+  // Each character of an expanded ligature still points to the same glyph.
+  function index<T extends { unicode: string }>(glyphs: T[]) {
+    const chars = glyphs.map((g) => normalizeForCompare(g.unicode).normalize('NFD'));
+    const positions = glyphs.flatMap((g, i) => Array<T>(chars[i].length).fill(g));
+    return { text: chars.join(''), positions };
+  }
+  const ocr = index(lines.flat().flatMap((word) => word.glyphs));
+  for (const run of runs) {
+    const native = index(run.glyphs.filter((g) => g.unicode && !hasGarbage(g.unicode)));
+    if (!native.text) continue;
+    // A match must not stop between a letter and its accent (Andre vs André).
+    const samePosition = (at: number) => {
+      if (/\p{M}/u.test(ocr.text[at + native.text.length] ?? '')) return false;
+      return native.positions.every((g, i) => {
+        const o = ocr.positions[at + i];
+        return Math.hypot(o.x - g.x, o.y - g.y) <= OCR_POSITION_TOLERANCE_EM * g.fontSize;
+      });
+    };
+    let at = ocr.text.indexOf(native.text);
+    while (at >= 0 && !samePosition(at)) at = ocr.text.indexOf(native.text, at + 1);
+    if (at < 0) return false;
+  }
+  return true;
+}
 
 /**
  * Read text a page's layer does not have with the host's OCR: render the page at READ_DPI, hand
  * over the region around the missing `lines` (grown by an em) or, with `lines` null, the whole page
- * (a picture without any text layer); keep the words that do not lie under the layer's own glyphs
+ * (no usable text layer); keep the words that do not lie under the layer's own glyphs
  * (its OCR glyphs, or with `allText` every glyph of a text page), and turn them into glyphs in user
  * space (letters at the boxes the OCR gives, origins on the line's baseline).
  */
-async function readText(oracle: OracleDocument, runs: GlyphRun[], pageIndex: number, lines: MissingLine[] | null, emPx: number, options: PdfReadOptions, allText = false): Promise<ExtraOcrPage | null> {
+async function readText(oracle: OracleDocument, runs: GlyphRun[], record: PageRecord, lines: MissingLine[] | null, emPx: number, options: PdfReadOptions, allText = false): Promise<ExtraOcrPage | null> {
+  const pageIndex = record.index;
   const k = READ_DPI / COVERAGE_DPI;
   const page = await oracle.render(pageIndex, READ_DPI / 72, options.canvasFactory);
   // The region holds the missing lines and, above and below, the rows next to them: a row whose
   // only OCR text is junk looks covered, so it is never reported missing itself.
   const growX = emPx * k;
   const growY = 2.5 * emPx * k;
-  const region = lines === null ? { x0: 0, y0: 0, x1: page.widthPx, y1: page.heightPx } : {
+  const initial = lines === null ? { x0: 0, y0: 0, x1: page.widthPx, y1: page.heightPx } : {
     x0: Math.max(0, Math.floor(Math.min(...lines.map((l) => l.x0)) * k - growX)),
     y0: Math.max(0, Math.floor(Math.min(...lines.map((l) => l.y0)) * k - growY)),
     x1: Math.min(page.widthPx, Math.ceil(Math.max(...lines.map((l) => l.x1)) * k + growX)),
     y1: Math.min(page.heightPx, Math.ceil(Math.max(...lines.map((l) => l.y1)) * k + growY)),
   };
-  const read = await options.recognizeText!(page.canvas.canvas, region, READ_DPI);
+  const recognize = (region: PxBox) => options.recognizeText!(page.canvas.canvas, region, READ_DPI);
+  const read = await recognize(initial);
   if (lines === null) {
     // Confidence decides whether the picture holds text; once it does, every word read is kept:
     // Tesseract is least sure of elided words ("d'avril", "d'actions"), and a word left out can be
     // neither found nor covered.
-    const sure = read.reduce((n, l) => n + l.words.filter((w) => (w.confidence ?? 100) >= MIN_WHOLE_PAGE_CONFIDENCE && letters(w.text).length >= 2).length, 0);
-    if (sure < MIN_WHOLE_PAGE_WORDS) return null;
+    const words = read.flatMap((l) => l.words).filter((w) => letters(w.text).length >= 2);
+    const sure = words.filter((w) => (w.confidence ?? 100) >= MIN_WHOLE_PAGE_CONFIDENCE).length;
+    // A picture may be noise. An undecodable page is known to contain text, even a single name.
+    const visibleText = (record.ownRuns ?? runs).some((r) => r.page === pageIndex && r.renderMode !== 3 && r.glyphs.length > 0);
+    const shortText = record.ocrFallback && visibleText && words.length < MIN_WHOLE_PAGE_WORDS
+      && words.some((w) => (w.confidence ?? 0) >= MIN_SHORT_TEXT_CONFIDENCE);
+    if (sure < MIN_WHOLE_PAGE_WORDS && !shortText) return null;
   }
-  const { boxes, chars } = ocrGlyphBoxes(runs, pageIndex, page.transform, allText);
+  // Nothing from the old layer should suppress words on a page we read in full.
+  const { boxes, chars } = ocrGlyphBoxes(lines === null ? [] : runs, pageIndex, page.transform, allText);
   // A word the layer already has (its glyphs lie under the word and spell about the same) is not
   // added twice; where the layer holds junk over the word ("[miesiąc | opowiezany ema"), the word
   // DocCloak read is added.
@@ -285,7 +326,8 @@ async function readText(oracle: OracleDocument, runs: GlyphRun[], pageIndex: num
   const up = unit([ux - ox, uy - oy]);
   const userPerPx = Math.hypot(rx - ox, ry - oy);
   const out: ExtraOcrWord[][] = [];
-  for (const line of read) {
+  const wordBoxes: PxBox[] = [];
+  function addLine(line: RecognizedLine, region: PxBox) {
     const words: ExtraOcrWord[] = [];
     const baselineAt = (px: number): number => {
       const { x0, y0, x1, y1 } = line.baseline;
@@ -294,10 +336,12 @@ async function readText(oracle: OracleDocument, runs: GlyphRun[], pageIndex: num
     // The line's text size: its tallest letters (capitals and ascenders reach about 0.72 em) over the baseline.
     const tops = line.words.map((w) => baselineAt(w.bbox.x0) - w.bbox.y0).filter((h) => h > 0).sort((p, q) => p - q);
     const sizePx = tops.length > 0 ? tops[tops.length - 1] / 0.72 : 0;
-    if (!(sizePx > 0)) continue;
+    if (!(sizePx > 0)) return;
     for (const w of line.words) {
       const box = { x0: w.bbox.x0 + region.x0, y0: w.bbox.y0 + region.y0, x1: w.bbox.x1 + region.x0, y1: w.bbox.y1 + region.y0 };
-      if (alreadyThere(box, w.text)) continue;
+      if (alreadyThere(box, w.text) || !w.text.trim()) continue;
+      if (region !== initial && wordBoxes.some((b) => b.x0 < box.x1 && b.x1 > box.x0 && b.y0 < box.y1 && b.y1 > box.y0)) continue;
+      if (record.ocrFallback) wordBoxes.push(box);
       const letters = (w.symbols && w.symbols.length > 0 ? w.symbols : [...w.text].map((ch, i, all) => ({
         text: ch,
         bbox: { x0: w.bbox.x0 + ((w.bbox.x1 - w.bbox.x0) * i) / all.length, y0: w.bbox.y0, x1: w.bbox.x0 + ((w.bbox.x1 - w.bbox.x0) * (i + 1)) / all.length, y1: w.bbox.y1 },
@@ -310,7 +354,41 @@ async function readText(oracle: OracleDocument, runs: GlyphRun[], pageIndex: num
       });
       words.push({ glyphs, size: sizePx * userPerPx, dir, up });
     }
-    if (words.length > 0) out.push(words);
+    if (!words.length) return;
+    // Insert a recovered heading before the body, preserving the OCR's own reading order.
+    const next = region === initial ? -1 : out.findIndex(([word]) => {
+      const { x, y } = word.glyphs[0];
+      return b * x + d * y + f > line.baseline.y0 + region.y0;
+    });
+    if (next < 0) out.push(words);
+    else out.splice(next, 0, words);
+  }
+  for (const line of read) addLine(line, initial);
+  if (record.ocrFallback) {
+    // When pdf.js returned glyph IDs, the actual native glyphs are in ownRuns.
+    const own = (record.ownRuns ?? runs).filter((r) => r.page === pageIndex);
+    // Text the walker has no runs for (a stream left out, a font the page does not declare) and text in
+    // pattern cells or soft masks cannot be checked against the OCR: the page stays blocked.
+    if (record.partialWalk || record.issues.some((issue) => issue.includes('unknown font')) || own.some((r) => r.space)) return null;
+    // Only render mode 3 is invisible by construction; white, transparent or covered text may still show.
+    const native = own.filter((r) => r.renderMode !== 3);
+    if (!coversNativeText(native, out)) return null;
+
+    // Unmapped glyphs have no spelling to compare. Require a word at each visible location.
+    const { boxes, emPx } = ocrGlyphBoxes(native, pageIndex, page.transform, true, (s) => !s || hasGarbage(s));
+    const visible = boxes.filter((b) => b.x1 > 0 && b.y1 > 0 && b.x0 < page.widthPx && b.y0 < page.heightPx);
+    const gaps = () => missingGlyphLines(visible, wordBoxes, emPx);
+    // Whole-page segmentation can skip isolated headings and page numbers. Retry each gap once.
+    const missing = gaps();
+    for (const gap of missing) {
+      const pad = (gap.y1 - gap.y0) / 3;
+      const crop = {
+        x0: Math.max(0, Math.floor(gap.x0 - pad)), y0: Math.max(0, Math.floor(gap.y0 - pad)),
+        x1: Math.min(page.widthPx, Math.ceil(gap.x1 + pad)), y1: Math.min(page.heightPx, Math.ceil(gap.y1 + pad)),
+      };
+      for (const line of await recognize(crop)) addLine(line, crop);
+    }
+    if (missing.length && gaps().length) return null;
   }
   return { page: pageIndex, lines: out };
 }

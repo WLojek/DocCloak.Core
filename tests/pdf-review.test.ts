@@ -2,7 +2,7 @@
  * Regression tests from the second review of the PDF module (T219): every case here
  * reproduced a defect found by the reviewers (layout, fonts, verifier, robustness).
  */
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { PDFDocument, PDFName, PDFString, StandardFonts } from '@cantoo/pdf-lib';
@@ -18,6 +18,7 @@ import type { PDFRawStream, PDFRef } from '@cantoo/pdf-lib';
 const FONTS = join(__dirname, '..', 'fonts', 'liberation');
 const FIXTURES = join(__dirname, 'fixtures', 'pdf');
 const ASSETS: PdfAssetPaths = { loadFont: async (file) => new Uint8Array(readFileSync(join(FONTS, file))) };
+const ocrOptions = { assets: ASSETS, canvasFactory: await nodeCanvasFactory() };
 
 function latin1(text: string): Uint8Array {
   return Uint8Array.from(text, (c) => c.charCodeAt(0) & 0xff);
@@ -383,17 +384,114 @@ describe('text the extractors could miss', () => {
     expect(result.rasterizedPages).toEqual([0]);
   });
 
-  it('a composite font without ToUnicode is unredactable even though pdf.js shows glyph ids as characters', async () => {
+  async function pdfWithoutToUnicode(title = 'Client Jan Kowalski', footer?: string): Promise<Uint8Array> {
     const doc = await newDoc();
     const lib = await doc.embedFont(new Uint8Array(readFileSync(join(FONTS, 'LiberationSans-Regular.ttf'))), { subset: false });
-    doc.addPage([400, 200]).drawText('Jan Kowalski', { x: 40, y: 100, size: 14, font: lib });
+    // The simple font on page one also lacks ToUnicode, but is perfectly readable.
+    doc.addPage([400, 200]).drawText('Cover page', { x: 40, y: 100, size: 14 });
+    const page = doc.addPage([400, 200]);
+    page.drawText(title, { x: 40, y: 100, size: 14, font: lib });
+    if (footer) page.drawText(footer, { x: 80, y: 40, size: 14, font: await doc.embedFont(StandardFonts.Helvetica) });
     const first = await PDFDocument.load(await doc.save({ useObjectStreams: false }), { updateMetadata: false });
     for (const [, obj] of first.context.enumerateIndirectObjects()) {
       const dict = obj as PDFDict;
       if (typeof dict.get === 'function' && dict.get(PDFName.of('Subtype'))?.toString() === '/Type0') dict.delete(PDFName.of('ToUnicode'));
     }
-    const extraction = await readPdf(await first.save({ useObjectStreams: false }), { assets: ASSETS });
-    expect(extraction.unredactable.map((u) => u.kind)).toEqual(['undecodable-text']);
+    return first.save({ useObjectStreams: false });
+  }
+
+  // Word bounds on the page rendered at 300 dpi.
+  function line(y: number, words: [string, number, number][], confidence?: number) {
+    return {
+      baseline: { x0: 167, y0: y, x1: 678, y1: y },
+      words: words.map(([text, x0, x1]) => ({ text, confidence, bbox: { x0, y0: y - 42, x1, y1: y + 1 } })),
+    };
+  }
+  const title = line(417, [['Client', 167, 316], ['Jan', 333, 427], ['Kowalski', 443, 678]]);
+
+  async function expectBlocked(ex: PdfExtraction) {
+    expect(ex.unredactable.map((u) => u.kind)).toEqual(['undecodable-text']);
+    await expect(writeAnonymizedPdfWithReport(ex, [])).rejects.toMatchObject({ code: 'unredactable-parts' });
+  }
+
+  it.skipIf(!ocrOptions.canvasFactory)('requires OCR to preserve the readable name at its own position on a mixed page', async () => {
+    const bytes = await pdfWithoutToUnicode('Client Jan Kowalski', 'Jan Kowalski');
+    const footer = (name: string) => line(667, [['Jan', 333, 427], [name, 443, 678]]);
+    const read = (...lines: typeof title[]) => readPdf(bytes, { ...ocrOptions, recognizeText: async () => lines });
+    for (const extra of [[], [title], [footer('Kowaiski')]]) {
+      const ex = await read(title, ...extra);
+      await expectBlocked(ex);
+      expect(ex.plainText).toContain('Jan Kowalski');
+      expect(ex.extraOcr).toBeUndefined();
+    }
+    const ex = await read(title, footer('Kowalski'));
+    expect(ex.unredactable).toEqual([]);
+    expect(ex.plainText.match(/Jan Kowalski/g)).toHaveLength(2);
+  });
+
+  it.skipIf(!ocrOptions.canvasFactory)('requires the undecodable title even when OCR confidently reads the footer', async () => {
+    const bytes = await pdfWithoutToUnicode('Jan Kowalski', 'Kowalski');
+    const footer = line(667, [['Kowalski', 333, 568]], 95);
+    const read = (retry: boolean) => readPdf(bytes, {
+      ...ocrOptions, recognizeText: async (_, { x0, y0 }) => {
+        if (!x0 && !y0) return [footer];
+        return retry ? [line(417 - y0, [['Jan', 167 - x0, 261 - x0], ['Kowalski', 277 - x0, 512 - x0]])] : [];
+      },
+    });
+    await expectBlocked(await read(false));
+    const ex = await read(true);
+    expect(ex.unredactable).toEqual([]);
+    expect(ex.plainText.trim().endsWith('Jan Kowalski\nKowalski')).toBe(true);
+  });
+
+  it.skipIf(!ocrOptions.canvasFactory)('matches a separate accent without accepting a missing one', async () => {
+    const read = async (name: string) => readPdf(await pdfWithoutToUnicode('Client Jan Kowalski', name), {
+      ...ocrOptions, recognizeText: async () => [title, line(667, [['Andre\u0301', 333, 489]])],
+    });
+    expect((await read('André')).unredactable).toEqual([]);
+    await expectBlocked(await read('Andre'));
+  });
+
+  it.skipIf(!ocrOptions.canvasFactory).each([1, 2])('requires high OCR confidence for %i words of undecodable text', async (count) => {
+    const words = title.words.slice(0, count);
+    const text = words.map((w) => w.text).join(' ');
+    const bytes = await pdfWithoutToUnicode(text);
+    const read = (confidence?: number) => readPdf(bytes, {
+      ...ocrOptions, recognizeText: async () => [{ ...title, words: words.map((w) => ({ ...w, confidence })) }],
+    });
+    for (const confidence of [undefined, 89]) await expectBlocked(await read(confidence));
+    const ex = await read(90);
+    expect(ex.unredactable).toEqual([]);
+    expect(ex.plainText.trim().endsWith(text)).toBe(true);
+    expect(ex.pages[1].ocrWholePage).toBe(count);
+  });
+
+  it('keeps undecodable text blocked when whole-page OCR is unavailable or unsuccessful', async () => {
+    const bytes = await pdfWithoutToUnicode();
+    for (const recognizeText of [undefined, async () => [], vi.fn().mockRejectedValue(new Error('OCR failed'))]) {
+      await expectBlocked(await readPdf(bytes, { ...ocrOptions, recognizeText }));
+    }
+  });
+
+  it.skipIf(!ocrOptions.canvasFactory)('replaces only the undecodable layer with OCR and exports it as a searchable scan even without edits', async () => {
+    const bytes = await pdfWithoutToUnicode();
+    const recognizeText = vi.fn(async () => [title]);
+    await expectBlocked(await readPdf(bytes, { ...ocrOptions, recognizeText, ocrImagePages: false }));
+    expect(recognizeText).not.toHaveBeenCalled();
+
+    const ex = await readPdf(bytes, { ...ocrOptions, recognizeText });
+    expect(recognizeText).toHaveBeenCalledOnce();
+    expect(ex.plainText.trim().replace(/\s+/g, ' ')).toBe('Cover page Client Jan Kowalski');
+    expect(ex).toMatchObject({ unredactable: [], rasterOnlyPages: [] });
+    expect(ex.pages[1].ocrWholePage).toBe(3);
+
+    for (const edits of [[], spans(ex.plainText, 'Jan Kowalski', '[PERSON_1]')]) {
+      const result = await writeAnonymizedPdfWithReport(ex, edits, [], ocrOptions);
+      expect(result).toMatchObject({ scanPages: [1], rasterizedPages: [] });
+      const after = await readPdf(new Uint8Array(await result.blob.arrayBuffer()), { assets: ASSETS });
+      expect(after.pages).toMatchObject([{ hasImages: false }, { ocrText: true }]);
+      expect(after.plainText.trim().replace(/\s+/g, ' ')).toBe(edits.length ? 'Cover page Client [PERSON_1]' : 'Cover page Client Jan Kowalski');
+    }
   });
 });
 

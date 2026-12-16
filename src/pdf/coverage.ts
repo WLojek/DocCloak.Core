@@ -111,8 +111,23 @@ function letterShapes(ink: Uint8Array, covered: Uint8Array, width: number, heigh
   return out;
 }
 
-/** Shapes on one row, each close to the next, as lines; only lines of LINE_MIN_SHAPES or more. */
-function groupLines(shapes: Shape[], emPx: number): MissingLine[] {
+/** Unlike ink inferred from pixels, even a single unmapped glyph needs OCR coverage. */
+export function missingGlyphLines(boxes: PxBox[], words: PxBox[], emPx: number): MissingLine[] {
+  const missing: Shape[] = [];
+  for (const box of boxes) {
+    const cx = (box.x0 + box.x1) / 2;
+    const cy = (box.y0 + box.y1) / 2;
+    // Allow for the gap between font metrics and the actual ink.
+    const pad = (box.y1 - box.y0) / 3;
+    if (!words.some((w) => cx >= w.x0 - pad && cx <= w.x1 + pad && cy >= w.y0 - pad && cy <= w.y1 + pad)) {
+      missing.push({ ...box, cx, cy });
+    }
+  }
+  return groupLines(missing, emPx, true);
+}
+
+/** Group nearby shapes on the same row, ignoring short marks when looking for text in a scan. */
+function groupLines(shapes: Shape[], emPx: number, includeShort = false): MissingLine[] {
   const sorted = [...shapes].sort((a, b) => a.cy - b.cy || a.x0 - b.x0);
   const rows: Shape[][] = [];
   for (const s of sorted) {
@@ -127,7 +142,7 @@ function groupLines(shapes: Shape[], emPx: number): MissingLine[] {
     const flush = (): void => {
       const x0 = Math.min(...run.map((s) => s.x0));
       const x1 = Math.max(...run.map((s) => s.x1));
-      if (run.length >= LINE_MIN_SHAPES && x1 - x0 >= LINE_MIN_WIDTH * emPx) {
+      if (includeShort || (run.length >= LINE_MIN_SHAPES && x1 - x0 >= LINE_MIN_WIDTH * emPx)) {
         lines.push({ x0, y0: Math.min(...run.map((s) => s.y0)), x1, y1: Math.max(...run.map((s) => s.y1)), shapes: run.length });
       }
       run = [];
@@ -147,7 +162,7 @@ function groupLines(shapes: Shape[], emPx: number): MissingLine[] {
  * transform [a b c d e f]; and the median glyph size in pixels (the page's text size, the scale
  * every rule above is measured in).
  */
-export function ocrGlyphBoxes(runs: GlyphRun[], page: number, transform: number[], allText = false): { boxes: PxBox[]; chars: string[]; emPx: number } {
+export function ocrGlyphBoxes(runs: GlyphRun[], page: number, transform: number[], allText = false, include = (s: string) => s.trim() !== ''): { boxes: PxBox[]; chars: string[]; emPx: number } {
   const [a, b, c, d, e, f] = transform;
   const scale = Math.hypot(a, b) || 1;
   const boxes: PxBox[] = [];
@@ -163,7 +178,7 @@ export function ocrGlyphBoxes(runs: GlyphRun[], page: number, transform: number[
     const vy = run.emY[1] / eyLen;
     const k = exLen / (run.local.fontSize * run.local.hscale || 1);
     for (const g of run.glyphs) {
-      if (g.unicode.trim() === '') continue;
+      if (!include(g.unicode)) continue;
       const w = g.advance * k;
       const xs: number[] = [];
       const ys: number[] = [];

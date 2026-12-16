@@ -477,11 +477,11 @@ describe('each page by what it holds: pictures without text read whole, text in 
     expect(await pageText(out)).not.toMatch(/Kowalski|600123456|Nowak|jan\.kowalski@example\.com/);
   });
 
-  it('a picture the OCR finds only noise on stays a page left as it is', async () => {
+  it.each([[5, 12], [2, 100]])('a picture with only %i words at %i%% confidence stays as it is', async (count, confidence) => {
     const factory = await nodeCanvasFactory();
     const scan = await buildScanPdf([{ kind: 'scan', lines: LINES, values: [], layer: 'none' }]);
     if (!scan || !factory) return;
-    const ocr = fakeOcr(scanWords(scan.words, 0).slice(0, 5), 12);
+    const ocr = fakeOcr(scanWords(scan.words, 0).slice(0, count), confidence);
     const ex = await readPdf(scan.bytes, { assets: ASSETS, canvasFactory: factory, recognizeText: ocr.recognizeText });
     expect(ex.pages[0]).toMatchObject({ imageOnly: true, ocrText: false, ocrWholePage: 0 });
     expect(ex.unredactable.map((u) => u.kind)).toEqual(['scanned-page']);

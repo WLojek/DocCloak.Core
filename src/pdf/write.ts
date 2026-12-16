@@ -179,13 +179,18 @@ export async function writeAnonymizedPdfWithReport(
       const editedPages = new Set<number>();
       for (const s of segments) editedPages.add(s.run.page);
       const rasterPages = new Set<number>();
+      const scanPages = new Set<number>();
       for (const page of model.pages) {
+        // Never copy an unreadable layer back, even on a page with no redactions.
+        if (page.ocrFallback === 'applied' && !removedPages.has(page.index)) {
+          scanPages.add(page.index);
+          continue;
+        }
         if (!editedPages.has(page.index) && !regionPages.has(page.index)) continue;
         if (page.issues.length > 0 || page.oracleText) rasterPages.add(page.index);
       }
       // Scan pages: an edit in an OCR text layer would leave the value in the picture under it, so the
       // page is rendered and the value painted over where the layer says it is.
-      const scanPages = new Set<number>();
       for (const s of segments) if (s.run.ocr && !rasterPages.has(s.run.page)) scanPages.add(s.run.page);
       // A page with an area hidden by hand is exported the same way: a picture cannot keep anything
       // under the black, and its values are painted over as on a scan (its text stays as a layer).

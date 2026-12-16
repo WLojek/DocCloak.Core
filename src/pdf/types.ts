@@ -151,7 +151,7 @@ export interface PdfPageInfo {
   /** True when the page shows images but no glyph at all (scanned page). */
   imageOnly: boolean;
   /**
-   * True when hidden text lies over an image on the page (a scan with an OCR text layer).
+   * True for a scan with an OCR layer or a page read entirely by OCR.
    * Redacted values in it are painted over in the picture, and the page is exported as an image.
    */
   ocrText: boolean;
@@ -169,7 +169,7 @@ export interface PdfPageInfo {
    */
   ocrReadWords?: number;
   /**
-   * On a page without any text layer (a picture only): the words DocCloak read on the whole page
+   * On a page without a usable text layer: the words DocCloak read on the whole page
    * with the host's OCR. Above 0 the page is handled as a scan with an OCR layer (`ocrText`); 0: read,
    * no text found (the page stays as it is). Absent when the page was not read.
    */
@@ -243,7 +243,7 @@ export interface PdfReadOptions {
    */
   checkOcrCoverage?: boolean;
   /**
-   * Read the pages without any text layer (pictures only) with `recognizeText`, so their text joins
+   * Read pages with missing or undecodable text layers with `recognizeText`, so their text joins
    * the document and their values are painted over like a scan's. Default true.
    */
   ocrImagePages?: boolean;
@@ -289,7 +289,7 @@ export interface ExtraOcrWord { glyphs: ExtraOcrGlyph[]; size: number; dir: [num
 
 /**
  * Text DocCloak read on a page where the text layer had none, by line. The writer re-creates the
- * same runs from it. `whole`: the page had no text layer at all and was read entirely.
+ * same runs from it. `whole`: the page had no usable text layer and was read entirely.
  */
 export interface ExtraOcrPage { page: number; lines: ExtraOcrWord[][]; whole?: boolean }
 

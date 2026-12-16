@@ -64,6 +64,8 @@ export interface PageRecord {
   hiddenGlyphs: number;
   /** True when the page text comes from the oracle (our decoder disagreed): edits rasterize the page. */
   oracleText: boolean;
+  /** Neither decoder could read the page. Only whole-page OCR can replace its text. */
+  ocrFallback?: 'needed' | 'applied';
   /** True when the page content is hostile to a viewer (exponential XObject graph, oversized content): pdf.js is never asked about it. */
   hostile?: boolean;
   /** Our decoder's runs and text of a raster-only page (kept for blacking out with our geometry too). */
@@ -302,15 +304,24 @@ export async function extractPdf(bytes: Uint8Array, options: ExtractOptions = {}
         }
       }
     }
+    // A composite font without a usable CMap can make pdf.js return glyph IDs as characters.
+    if (walker.undecodableGlyphs > 0 && (!record.oracleText || oracleGarbage || walker.unreadableCompositeFont)) {
+      record.ocrFallback = 'needed';
+    }
     const extra = options.extraOcr?.find((x) => x.page === p);
+    if (record.ocrFallback && extra?.whole && extra.lines.some((line) => line.length > 0)) {
+      // Discard both the text and its positions before adding the OCR layer.
+      text.truncate(pageTextStart);
+      runs.length = pageRunStart;
+      record.oracleText = false;
+      record.ocrFallback = 'applied';
+    }
     if (extra && !record.oracleText && extra.lines.length > 0) {
       record.info.ocrReadWords = appendExtraOcrRuns(p, extra.lines, runs, text);
-      // A picture without any text layer, read whole by DocCloak's OCR: from here on a scan with an
-      // OCR layer (its values are painted over in the picture), not a page left as it is.
-      if (extra.whole && record.info.imageOnly && record.info.ocrReadWords > 0) record.info.ocrText = true;
+      if (extra.whole && record.info.ocrReadWords > 0) record.info.ocrText = true;
     }
     record.info.textEnd = text.length;
-    if (record.info.imageOnly && record.info.ocrText) {
+    if (record.ocrFallback === 'applied' || (record.info.imageOnly && record.info.ocrText)) {
       // A scan with an OCR text layer: detection reads the layer, and the writer paints the
       // placeholders into the picture where the layer says the values are.
     } else if (record.info.imageOnly) {
@@ -324,11 +335,7 @@ export async function extractPdf(bytes: Uint8Array, options: ExtractOptions = {}
     } else if (walker.sawImage) {
       warnings.push(`page ${p + 1}: contains images; text inside images is not scanned`);
     }
-    // Glyphs our decoder cannot read make the page unredactable, unless the reference extractor
-    // read the page (its text drives detection and the page is rasterized when edited). pdf.js's
-    // reading does not count when it holds garbage characters or comes from a composite font
-    // without a usable CMap (glyph ids shown as characters): no detector could find a value there.
-    if (walker.undecodableGlyphs > 0 && (!record.oracleText || oracleGarbage || walker.unreadableCompositeFont)) {
+    if (record.ocrFallback === 'needed') {
       unredactable.push({
         part: `page ${p + 1}`,
         kind: 'undecodable-text',
