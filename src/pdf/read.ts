@@ -111,10 +111,11 @@ export async function readPdf(input: PdfInput, options: PdfReadOptions = {}): Pr
       const page = res.pages[index];
       try {
         const rendered = await oracle.render(index, COVERAGE_DPI / 72, options.canvasFactory);
-        // On a scan the OCR layer is the text; on a text page every glyph of its layer is.
-        const allText = !page.ocrText;
-        const { boxes, emPx } = ocrGlyphBoxes(res.runs, index, rendered.transform, allText);
-        const lines = findTextWithoutOcr(rendered.canvas.getImageData(), rendered.widthPx, rendered.heightPx, boxes, emPx);
+        // A hidden page number over a footer image sets ocrText even on a native text page.
+        // Include native glyphs in both the coverage check and word deduplication on mixed pages.
+        const allText = !page.imageOnly;
+        const { boxes, emPx, nativeEm } = ocrGlyphBoxes(res.runs, index, rendered.transform, allText);
+        const lines = findTextWithoutOcr(rendered.canvas.getImageData(), rendered.widthPx, rendered.heightPx, boxes, emPx, nativeEm);
         if (lines.length > 0) {
           missing.set(index, lines.length);
           if (options.recognizeText) {

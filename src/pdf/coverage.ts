@@ -36,12 +36,15 @@ const LINE_MAX_GAP = 1.2;
 /** A line needs this many shapes and this width (em): a short word, never a lone mark or the tip of a covered word. */
 const LINE_MIN_SHAPES = 5;
 const LINE_MIN_WIDTH = 2;
+/** A native glyph larger than this many OCR ems covers a shape only when the shape is at least LARGE_NATIVE_LETTER of the glyph's size tall. */
+const LARGE_NATIVE = 1.5;
+const LARGE_NATIVE_LETTER = 0.35;
 
 /**
  * Lines of text-like ink in `rgba` (width x height, RGBA) that none of
  * `ocrBoxes` covers. `emPx` is the page's typical OCR text size in pixels.
  */
-export function findTextWithoutOcr(rgba: Uint8ClampedArray, width: number, height: number, ocrBoxes: PxBox[], emPx: number): MissingLine[] {
+export function findTextWithoutOcr(rgba: Uint8ClampedArray, width: number, height: number, ocrBoxes: PxBox[], emPx: number, nativeEm: number[] = []): MissingLine[] {
   if (!(emPx >= 4) || width <= 0 || height <= 0) return [];
   const n = width * height;
   const paper = paperLuminance(rgba, n);
@@ -52,15 +55,23 @@ export function findTextWithoutOcr(rgba: Uint8ClampedArray, width: number, heigh
   }
   // Coverage: every OCR glyph box, grown by a third of an em (layers sit a little off the print).
   const covered = new Uint8Array(n);
+  // Under a native glyph much larger than the OCR text: the size of the smallest such glyph over the
+  // pixel. It covers its own letters, not small print that happens to lie inside its box.
+  const largeEm = new Float32Array(n);
   const grow = Math.round(emPx / 3);
-  for (const b of ocrBoxes) {
+  ocrBoxes.forEach((b, i) => {
     const x0 = Math.max(0, Math.floor(b.x0) - grow);
     const x1 = Math.min(width, Math.ceil(b.x1) + grow);
     const y0 = Math.max(0, Math.floor(b.y0) - grow);
     const y1 = Math.min(height, Math.ceil(b.y1) + grow);
-    for (let y = y0; y < y1; y++) covered.fill(1, y * width + x0, y * width + x1);
-  }
-  const shapes = letterShapes(ink, covered, width, height, emPx);
+    const size = nativeEm[i] ?? 0;
+    if (size > LARGE_NATIVE * emPx) {
+      for (let y = y0; y < y1; y++) for (let p = y * width + x0; p < y * width + x1; p++) if (largeEm[p] === 0 || size < largeEm[p]) largeEm[p] = size;
+    } else {
+      for (let y = y0; y < y1; y++) covered.fill(1, y * width + x0, y * width + x1);
+    }
+  });
+  const shapes = letterShapes(ink, covered, width, height, emPx, largeEm);
   return groupLines(shapes, emPx);
 }
 
@@ -76,7 +87,7 @@ function paperLuminance(rgba: Uint8ClampedArray, n: number): number {
 interface Shape extends PxBox { cx: number; cy: number }
 
 /** Connected ink components (4-neighbour) that are letter-sized and not covered by the OCR layer. */
-function letterShapes(ink: Uint8Array, covered: Uint8Array, width: number, height: number, emPx: number): Shape[] {
+function letterShapes(ink: Uint8Array, covered: Uint8Array, width: number, height: number, emPx: number, largeEm: Float32Array): Shape[] {
   const label = new Int32Array(width * height);
   const out: Shape[] = [];
   const stack: number[] = [];
@@ -87,12 +98,14 @@ function letterShapes(ink: Uint8Array, covered: Uint8Array, width: number, heigh
     label[start] = next;
     stack.push(start);
     let x0 = width, y0 = height, x1 = 0, y1 = 0, count = 0, under = 0;
+    const underLarge: number[] = [];
     while (stack.length > 0) {
       const p = stack.pop()!;
       const x = p % width;
       const y = (p - x) / width;
       count++;
       if (covered[p]) under++;
+      else if (largeEm[p] > 0) underLarge.push(largeEm[p]);
       if (x < x0) x0 = x;
       if (x > x1) x1 = x;
       if (y < y0) y0 = y;
@@ -105,6 +118,7 @@ function letterShapes(ink: Uint8Array, covered: Uint8Array, width: number, heigh
     const h = y1 - y0 + 1;
     const w = x1 - x0 + 1;
     if (h < SHAPE_MIN_HEIGHT * emPx || h > SHAPE_MAX_HEIGHT * emPx || w > SHAPE_MAX_WIDTH * emPx) continue;
+    for (const size of underLarge) if (h >= LARGE_NATIVE_LETTER * size) under++;
     if (count < 3 || under / count >= COVERED_SHARE) continue;
     out.push({ x0, y0, x1: x1 + 1, y1: y1 + 1, cx: (x0 + x1) / 2, cy: (y0 + y1) / 2 });
   }
@@ -144,17 +158,20 @@ function groupLines(shapes: Shape[], emPx: number): MissingLine[] {
 /**
  * Pixel boxes of every OCR glyph on `page` (runs marked `ocr`; with `allText`, every glyph of the
  * page's text layer), from 0.3 em below the baseline to 0.9 em above it, through the render
- * transform [a b c d e f]; and the median glyph size in pixels (the page's text size, the scale
- * every rule above is measured in).
+ * transform [a b c d e f]. Use the median OCR glyph size in pixels for the coverage rules,
+ * falling back to the text layer's median when the page has no OCR glyphs.
  */
-export function ocrGlyphBoxes(runs: GlyphRun[], page: number, transform: number[], allText = false): { boxes: PxBox[]; chars: string[]; emPx: number } {
+export function ocrGlyphBoxes(runs: GlyphRun[], page: number, transform: number[], allText = false): { boxes: PxBox[]; chars: string[]; emPx: number; nativeEm: number[] } {
   const [a, b, c, d, e, f] = transform;
   const scale = Math.hypot(a, b) || 1;
   const boxes: PxBox[] = [];
   const chars: string[] = [];
-  const sizes: number[] = [];
+  const nativeEm: number[] = [];
+  const ocrSizes: number[] = [];
+  const textSizes: number[] = [];
   for (const run of runs) {
     if (run.page !== page || run.space || (!allText && !run.ocr)) continue;
+    const runSizes = run.ocr ? ocrSizes : textSizes;
     const exLen = Math.hypot(run.emX[0], run.emX[1]) || 1;
     const eyLen = Math.hypot(run.emY[0], run.emY[1]) || 1;
     const ux = run.emX[0] / exLen;
@@ -175,9 +192,13 @@ export function ocrGlyphBoxes(runs: GlyphRun[], page: number, transform: number[
       }
       boxes.push({ x0: Math.min(...xs), y0: Math.min(...ys), x1: Math.max(...xs), y1: Math.max(...ys) });
       chars.push(g.unicode);
-      sizes.push(g.fontSize * scale);
+      nativeEm.push(run.ocr ? 0 : g.fontSize * scale);
+      runSizes.push(g.fontSize * scale);
     }
   }
+  // Large native headings on a scan must not raise the minimum size of missing print.
+  const sizes = ocrSizes.length ? ocrSizes : textSizes;
   sizes.sort((p, q) => p - q);
-  return { boxes, chars, emPx: sizes[sizes.length >> 1] ?? 0 };
+  // Only next to an OCR layer: on a page without one the text size is the native text's own.
+  return { boxes, chars, emPx: sizes[sizes.length >> 1] ?? 0, nativeEm: ocrSizes.length ? nativeEm : [] };
 }

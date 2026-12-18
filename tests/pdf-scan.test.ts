@@ -5,7 +5,7 @@
 import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { PDFDocument, PDFDict, PDFName, PDFRawStream, PDFString, degrees } from '@cantoo/pdf-lib';
+import { PDFDocument, PDFDict, PDFName, PDFRawStream, PDFString, StandardFonts, degrees } from '@cantoo/pdf-lib';
 import { readPdf, writeAnonymizedPdfWithReport, extractPdf, verifyPdf } from '../src/pdf/index.ts';
 import type { PdfAssetPaths } from '../src/pdf/index.ts';
 import { decodeStream, getDict, getName, getNumber } from '../src/pdf/objects.ts';
@@ -22,7 +22,10 @@ import type { ScanPageSpec } from './helpers/fixtures/pdf-scan.ts';
 import { writeOutput } from './helpers/package-scan.ts';
 
 const FONTS = join(__dirname, '..', 'fonts', 'liberation');
-const ASSETS: PdfAssetPaths = { loadFont: async (file) => new Uint8Array(readFileSync(join(FONTS, file))) };
+const ASSETS: PdfAssetPaths = {
+  loadFont: async (file) => new Uint8Array(readFileSync(join(FONTS, file))),
+  standardFontDataUrl: join(__dirname, '..', 'node_modules', 'pdfjs-dist', 'standard_fonts') + '/',
+};
 
 const LINES = [
   ['Umowa', 'zawarta', 'z', 'Kowalski', 'Jan,', 'Warszawa.'],
@@ -307,7 +310,6 @@ function glyphAt(glyphs: Array<{ unicode: string }>, at: number): number {
 describe('transparent text (ExtGState alpha)', () => {
   async function onePage(content: string, gstate: Record<string, number>): Promise<Uint8Array> {
     const doc = await PDFDocument.create({ updateMetadata: false });
-    const { StandardFonts } = await import('@cantoo/pdf-lib');
     const font = await doc.embedFont(StandardFonts.Helvetica);
     const page = doc.addPage([400, 200]);
     page.node.setFontDictionary(PDFName.of('F1'), font.ref);
@@ -509,6 +511,55 @@ describe('each page by what it holds: pictures without text read whole, text in 
     const text = await pageText(out);
     expect(text).toContain('Klient: [PERSON_1] Jan');
     expect(text).not.toMatch(/Kowalski|600123456|Nowak/);
+  });
+
+  // A page number in an OCR layer can coexist with native text. Place the native word near
+  // the unread row so that the OCR crop can also contain a word already in the PDF.
+  async function mixedPage(size: number, unreadLines: string[][]) {
+    const scan = await buildScanPdf([{ kind: 'scan', layer: 'alpha', lines: [['1']], unreadLines, values: ['85010212342'] }]);
+    if (!scan) return;
+    const doc = await PDFDocument.load(scan.bytes);
+    const page = doc.getPage(0);
+    const font = await doc.embedFont(StandardFonts.Helvetica);
+    const text = 'Kowalski';
+    const x = 72, y = size === 11 ? 668 : 730;
+    page.drawText(text, { x, y, size, font });
+    const k = SCAN_DPI / 72;
+    const baseline = (page.getHeight() - y) * k;
+    const native = { text, baseline, x0: x * k, x1: (x + font.widthOfTextAtSize(text, size)) * k, y0: baseline - 0.75 * size * k, y1: baseline };
+    const printed = scan.words.filter((w) => w.unread).map((w) => ({ ...w, baseline: w.unread!.baseline }));
+    return { bytes: await doc.save(), native, printed };
+  }
+
+  it('an OCR page number does not cause a second reading of native text or duplicate placeholders', async () => {
+    const factory = await nodeCanvasFactory();
+    const pdf = await mixedPage(11, []);
+    if (!pdf || !factory) return;
+    const ocr = fakeOcr([pdf.native]);
+    const ex = await readPdf(pdf.bytes, { assets: ASSETS, canvasFactory: factory, recognizeText: ocr.recognizeText });
+    expect(ex.pages[0]).toMatchObject({ imageOnly: false, ocrText: true });
+    expect(ocr.calls()).toBe(0);
+    expect(ex.plainText.match(/Kowalski/g)).toHaveLength(1);
+    const result = await writeAnonymizedPdfWithReport(ex, spans(ex.plainText, 'Kowalski', '[PERSON_1]'), [], { assets: ASSETS, canvasFactory: factory });
+    expect(result.scanPages).toEqual([]);
+    expect(result.rasterizedPages).toEqual([]);
+    expect((await pageText(new Uint8Array(await result.blob.arrayBuffer()))).match(/\[PERSON_1\]/g)).toHaveLength(1);
+  });
+
+  it.each([11, 40])('a mixed page with %i pt native text still reads and redacts small print in an image', async (size) => {
+    const factory = await nodeCanvasFactory();
+    const pdf = await mixedPage(size, [['Telefon', '85010212342']]);
+    if (!pdf || !factory) return;
+    const ocr = fakeOcr(size === 11 ? [pdf.native, ...pdf.printed] : pdf.printed);
+    const ex = await readPdf(pdf.bytes, { assets: ASSETS, canvasFactory: factory, recognizeText: ocr.recognizeText });
+    expect(ex.pages[0]).toMatchObject({ imageOnly: false, ocrText: true, ocrMissingLines: 1, ocrReadWords: 2 });
+    expect(ex.plainText.match(/Kowalski/g)).toHaveLength(1);
+    const reps = spans(ex.plainText, '85010212342', '[PHONE_1]');
+    const result = await writeAnonymizedPdfWithReport(ex, reps, [], { assets: ASSETS, canvasFactory: factory });
+    const out = new Uint8Array(await result.blob.arrayBuffer());
+    expect(result.scanPages).toEqual([0]);
+    expect(redPixels(await pageImage(out, 0))).toBe(0);
+    expect(await pageText(out)).toContain('[PHONE_1]');
   });
 
   it('a text page with an image that shows a value: the image text is read, and the page is painted to cover it', async () => {
