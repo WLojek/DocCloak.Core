@@ -47,6 +47,8 @@ async function read(decorate: Decorate) {
 describe('mixed pages: native text does not hide print the OCR layer lacks', () => {
   const cases: Array<[string, Decorate]> = [
     ['a small native footer elsewhere (control)', (page, font) => page.drawText('Strona 1 z 3', { x: 72, y: 40, size: 10, font })],
+    ['a 14 pt native line right above the row', (page, font, y, x) => page.drawText('ZALACZNIK NR 1', { x, y: y + 11, size: 14, font })],
+    ['a 16 pt native line right below the row', (page, font, y, x) => page.drawText('ZALACZNIK NR 1', { x, y: y - 15, size: 16, font })],
     ['a 24 pt native heading right above the row', (page, font, y, x) => page.drawText('ZALACZNIK NR 1', { x, y: y + 11, size: 24, font })],
     ['a 36 pt native heading right above the row', (page, font, y, x) => page.drawText('ZALACZNIK NR 1', { x, y: y + 11, size: 36, font })],
     ['a semi-transparent 72 pt native watermark across the row', (page, font, y) => page.drawText('DRAFT', { x: 60, y: y - 20, size: 72, font, color: rgb(0.5, 0.5, 0.5), opacity: 0.3 })],

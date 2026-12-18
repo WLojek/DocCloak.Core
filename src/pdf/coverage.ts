@@ -60,11 +60,13 @@ export function findTextWithoutOcr(rgba: Uint8ClampedArray, width: number, heigh
   const largeEm = new Float32Array(n);
   const grow = Math.round(emPx / 3);
   ocrBoxes.forEach((b, i) => {
-    const x0 = Math.max(0, Math.floor(b.x0) - grow);
-    const x1 = Math.min(width, Math.ceil(b.x1) + grow);
-    const y0 = Math.max(0, Math.floor(b.y0) - grow);
-    const y1 = Math.min(height, Math.ceil(b.y1) + grow);
     const size = nativeEm[i] ?? 0;
+    // A native glyph is drawn exactly where its box is: only an OCR layer sits a little off the print.
+    const g = size > 0 ? 0 : grow;
+    const x0 = Math.max(0, Math.floor(b.x0) - g);
+    const x1 = Math.min(width, Math.ceil(b.x1) + g);
+    const y0 = Math.max(0, Math.floor(b.y0) - g);
+    const y1 = Math.min(height, Math.ceil(b.y1) + g);
     if (size > LARGE_NATIVE * emPx) {
       for (let y = y0; y < y1; y++) for (let p = y * width + x0; p < y * width + x1; p++) if (largeEm[p] === 0 || size < largeEm[p]) largeEm[p] = size;
     } else {
