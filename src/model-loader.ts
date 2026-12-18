@@ -125,6 +125,24 @@ export function parseVerificationMarker(value: string, sha256: string): number |
   return Number(match[2]);
 }
 
+// WebKit can fail both blob.arrayBuffer() and blob.stream() on large models.
+// Read one slice at a time for hashing, inference and Cache Storage.
+export function modelResponse(blob: Blob): Response {
+  const block = 8 * 1024 * 1024;
+  if (blob.size <= block) return new Response(blob);
+
+  let offset = 0;
+  const body = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      const part = blob.slice(offset, offset + block);
+      controller.enqueue(new Uint8Array(await part.arrayBuffer()));
+      offset += part.size;
+      if (offset >= blob.size) controller.close();
+    },
+  });
+  return new Response(body, { headers: blob.type ? { 'Content-Type': blob.type } : undefined });
+}
+
 /**
  * SHA-256 of a blob as lowercase hex. WebCrypto has no streaming digest,
  * so the blob is hashed as one contiguous buffer: peak cost is one extra
@@ -132,7 +150,7 @@ export function parseVerificationMarker(value: string, sha256: string): number |
  * own copy.
  */
 async function sha256Hex(blob: Blob): Promise<string> {
-  const buffer = await blob.arrayBuffer();
+  const buffer = await modelResponse(blob).arrayBuffer();
   const digest = await crypto.subtle.digest('SHA-256', buffer);
   return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
 }

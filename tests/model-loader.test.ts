@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import {
   fetchModelBlob,
+  modelResponse,
   evictModelFromCache,
   verificationMarkerKey,
   verificationMarkerValue,
@@ -14,6 +15,27 @@ import {
 } from '../src/model-loader.ts';
 import { memoryBlobCache, memoryKV } from '../src/env.ts';
 import type { CoreEnv } from '../src/env.ts';
+
+describe('modelResponse', () => {
+  it('preserves bytes across slices without reading the full blob at once', async () => {
+    const input = new Uint8Array(8 * 1024 * 1024 + 3);
+    input.set([1, 2, 3, 4], input.length - 4);
+    const blob = new Blob([input], { type: 'application/octet-stream' });
+    vi.spyOn(blob, 'arrayBuffer').mockRejectedValue(new DOMException('I/O', 'NotReadableError'));
+    vi.spyOn(blob, 'stream').mockImplementation(() => { throw new Error('full read'); });
+    const response = modelResponse(blob);
+    expect(response.headers.get('Content-Type')).toBe(blob.type);
+    expect(Buffer.from(await response.arrayBuffer()).equals(input)).toBe(true);
+  });
+
+  it('rejects on a failed slice instead of returning partial data', async () => {
+    const blob = new Blob([new Uint8Array(8 * 1024 * 1024 + 1)]);
+    const last = blob.slice(-1);
+    vi.spyOn(last, 'arrayBuffer').mockRejectedValue(new Error('read failed'));
+    vi.spyOn(blob, 'slice').mockReturnValueOnce(blob.slice(0, -1)).mockReturnValueOnce(last);
+    await expect(modelResponse(blob).arrayBuffer()).rejects.toThrow('read failed');
+  });
+});
 
 /**
  * Build a Response-like object with a streaming body that yields the given

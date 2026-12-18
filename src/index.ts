@@ -16,6 +16,7 @@ export const CORE_PACKAGE_NAME = '@doccloak/core';
 // T006: model loader
 export {
   fetchModelBlob,
+  modelResponse,
   evictModelFromCache,
   retryAsync,
   ModelIntegrityError,

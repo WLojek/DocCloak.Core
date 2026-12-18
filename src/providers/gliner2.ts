@@ -36,7 +36,7 @@ import type { DetectedEntity, DetectionProvider, EntityType, ProgressCallback } 
 import { throwIfAborted } from '../types.ts';
 import type { CoreEnv } from '../env.ts';
 import type { ModelLoaderEnv, ModelVerification, TokenizerFiles, TokenizerFileSpec } from '../model-loader.ts';
-import { fetchModelBlob, loadPinnedTokenizer } from '../model-loader.ts';
+import { fetchModelBlob, loadPinnedTokenizer, modelResponse } from '../model-loader.ts';
 import { greedySelect, type RawSpan } from './gliner.ts';
 
 // ── Model config ──────────────────────────────────────────
@@ -247,7 +247,7 @@ export class Gliner2Provider implements DetectionProvider {
         tasks.push(loadPinnedTokenizer(this.env, GLINER2_TOKENIZER_FILES, TOKENIZER_HF).then((t: unknown) => { this.tokenizer = t; }));
       }
       const [graphBlob, dataBlob] = await Promise.all(tasks) as [Blob, Blob | null];
-      const graphBytes = new Uint8Array(await graphBlob.arrayBuffer());
+      const graphBytes = new Uint8Array(await modelResponse(graphBlob).arrayBuffer());
       this.session = await ort.InferenceSession.create(graphBytes, {
         executionProviders: ['wasm'],
         ...(data && dataBlob ? { externalData: [{ path: data.dataPath, data: dataBlob }] } : {}),
