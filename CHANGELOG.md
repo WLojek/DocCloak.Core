@@ -6,6 +6,49 @@ project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.18.2] - 2026-12-18
+
+One fix for PDFs that mix real text with scanned pictures, contributed by
+[@pommedeterresautee](https://github.com/pommedeterresautee). Nothing a
+0.18.1 host uses was changed.
+
+### Fixed
+
+- **A PDF page with its own text and a picture that carries OCR text was
+  read twice**
+  ([#8](https://github.com/WLojek/DocCloak.Core/pull/8), found and fixed by
+  [@pommedeterresautee](https://github.com/pommedeterresautee)). One hidden
+  OCR word over a picture was enough, for example a page number over a
+  footer image: the page was then checked like a scan, every line of its
+  real text counted as "missing from the OCR layer", the host's OCR read
+  those lines again and the text came out a second time, with a second set
+  of placeholders. On a 14-page terms-and-conditions file this was 656
+  lines on 13 pages and 13 OCR passes for nothing, and `plainText` twice as
+  long as the document. On such a page the real text now counts in the
+  coverage check and in the comparison of OCR words with what is already
+  there, and the size of missing print is still measured on the OCR layer,
+  so a large heading does not raise it. The same file is now read once,
+  with no OCR pass.
+- **Print that the OCR layer lacks is still found next to real text.**
+  Counting real text as coverage must not hide small print in the picture
+  around it. A glyph much larger than the OCR text (a heading, a watermark)
+  covers its own letters only, not small print inside its box, and the
+  boxes of real glyphs are no longer grown by a third of an em the way OCR
+  boxes are (an OCR layer sits a little off the print, real text does not).
+  A row with a personal number that the OCR layer lacks is read and painted
+  over with a 14 pt line right above it, a 16 pt line right below it, a 24
+  or 36 pt heading above it and a 72 pt watermark across it, as in 0.18.1.
+
+### Known limits
+
+- Real text printed directly across a row that the OCR layer lacks hides
+  that row from the check, as it already does on a text page with a
+  picture. 0.18.1 read such a row on a scan in most cases.
+- A word that stands at the same place both as visible real text and as
+  hidden OCR text is added a third time when the host's OCR reads the
+  region around it (twice in 0.18.1). The result is a duplicate
+  placeholder, never an unprotected value.
+
 ## [0.18.1] - 2026-11-25
 
 One fix, for Safari. Nothing a 0.18.0 host uses was removed, but a host must
