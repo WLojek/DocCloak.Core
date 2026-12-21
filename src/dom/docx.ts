@@ -21,6 +21,7 @@ import {
   scrubUnmappedValues,
   scrubDocPropsParts,
   normalizeZipEntries,
+  generatePackageBlob,
   readXmlPart,
   writeXmlPart,
   isDocPropsUserText,
@@ -776,7 +777,8 @@ export async function writeAnonymizedDocx(
  *    docProps), so a value the extractors never saw cannot leave in a part
  *    they do not read;
  * 6. container normalisation (T179): every zip entry dated 1980-01-01 with
- *    an empty comment, empty archive comment; then zip generation.
+ *    an empty comment, empty archive comment; then zip generation, every
+ *    entry inflated and written anew with DEFLATE (generatePackageBlob).
  */
 export async function writeAnonymizedDocxWithReport(
   extraction: DocxExtraction,
@@ -833,8 +835,7 @@ export async function writeAnonymizedDocxWithReport(
   const scrub = await scrubPackageValues(extraction.zip, valueReplacements, { skip: contentPaths });
 
   normalizeZipEntries(extraction.zip);
-  const blob = await extraction.zip.generateAsync({
-    type: 'blob',
+  const blob = await generatePackageBlob(extraction.zip, {
     mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
     comment: '',
   });
@@ -905,8 +906,7 @@ export async function writeRestoredDocxWithReport(
     extraction.zip.file(part.path, serializer.serializeToString(part.xmlDoc));
   }
   const outsideText = await restoreOutsideText(extraction.zip, options.restoreText);
-  const blob = await extraction.zip.generateAsync({
-    type: 'blob',
+  const blob = await generatePackageBlob(extraction.zip, {
     mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   });
   return { blob, outsideText };

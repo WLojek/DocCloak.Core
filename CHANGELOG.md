@@ -22,6 +22,25 @@ project follows [Semantic Versioning](https://semver.org/).
   when that fails, so a browser without the limit loads exactly as before.
   The external weights of GLiNER2 and OpenAI Privacy Filter go to ONNX
   Runtime as bytes, not as a Blob it would read whole.
+- **An exported DOCX or XLSX was many times larger than the file it came
+  from** ([DocCloak#9](https://github.com/WLojek/DocCloak/issues/9),
+  reported by [@BiGHeaDMaX](https://github.com/BiGHeaDMaX)). Every entry of
+  the exported package was written with the ZIP method STORE, so the file
+  was as large as its unpacked parts: a 39 KB document came out as 815 KB.
+  `writeAnonymizedDocx`, `writeAnonymizedXlsx`, `writeRestoredDocx` and
+  their `WithReport` forms now write every entry that has content with
+  DEFLATE (zlib level 6). For 38 documents and workbooks of 0.98 MB in all,
+  the exports went from 17.98 MB to 0.93 MB. The unpacked content of every
+  entry, the entry names, their order, dates, comments and attributes are
+  what they were. Nothing in the public interface changed.
+- The archive is built anew from inflated content, never by copying
+  compressed bytes of the source. JSZip's own `compression` option copies
+  an entry that is DEFLATE in the source and that the writer did not
+  rewrite as it is, without inflating it: bytes after the end of its
+  DEFLATE stream would reach the export, and its declared size would not
+  be checked. An entry whose declared size is wrong is still refused, and
+  a STORE entry with a wrong declared size is now refused too (it was
+  copied with the wrong size in its header).
 
 ### Added
 
@@ -31,6 +50,14 @@ project follows [Semantic Versioning](https://semver.org/).
   Response(blob))` needs a second attempt with `modelResponse(blob)`:
   without it the write fails in Safari 27.3 and the model is downloaded on
   every start.
+
+### Known limits
+
+- Compressing costs time on a package that holds much data that does not
+  compress, such as photos: about 3 s more for every 100 MB of them, and
+  at the peak about one unpacked size more memory than before. A package
+  of mostly XML or other data that compresses takes less memory than
+  before. Documents of a few megabytes export as fast as they did.
 
 ## [0.18.2] - 2026-12-18
 
