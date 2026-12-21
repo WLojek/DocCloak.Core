@@ -146,7 +146,7 @@ export function modelResponse(blob: Blob): Response {
 const SLICE_BYTES = 8 * 1024 * 1024;
 
 /** The bytes of a blob, read one slice at a time into a single buffer of the final size. */
-async function readInSlices(blob: Blob): Promise<Uint8Array<ArrayBuffer>> {
+async function readInSlices(blob: Blob): Promise<Uint8Array> {
   const bytes = new Uint8Array(blob.size);
   for (let offset = 0; offset < blob.size; offset += SLICE_BYTES) {
     const part = new Uint8Array(await blob.slice(offset, offset + SLICE_BYTES).arrayBuffer());
@@ -173,7 +173,7 @@ async function readInSlices(blob: Blob): Promise<Uint8Array<ArrayBuffer>> {
  * model size of garbage at the peak (GLiNER2 okasi in the app: 2.6 GB
  * whole, up to 3.1 GB in slices).
  */
-export async function readModelBytes(blob: Blob): Promise<Uint8Array<ArrayBuffer>> {
+export async function readModelBytes(blob: Blob): Promise<Uint8Array> {
   try {
     return new Uint8Array(await blob.arrayBuffer());
   } catch (err) {
@@ -182,6 +182,14 @@ export async function readModelBytes(blob: Blob): Promise<Uint8Array<ArrayBuffer
   }
   return readInSlices(blob);
 }
+
+/**
+ * `T`, without letting this position decide what `T` is: in sessionFromModelBlob
+ * the options type comes from the `options` argument, and the factory is then
+ * checked against it. `NoInfer<T>` says the same, but it would make the
+ * package's declarations need TypeScript 5.4 in every project that uses them.
+ */
+export type OptionsAsGiven<T> = [T][T extends unknown ? 0 : never];
 
 /** The two ways `ort.InferenceSession` takes a model that sessionFromModelBlob uses. */
 export interface ModelSessionFactory<Session, Options> {
@@ -202,12 +210,12 @@ export interface ModelSessionFactory<Session, Options> {
  */
 export async function sessionFromModelBlob<Session, Options>(
   blob: Blob,
-  factory: ModelSessionFactory<Session, NoInfer<Options>>,
+  factory: ModelSessionFactory<Session, OptionsAsGiven<Options>>,
   options: Options,
 ): Promise<Session> {
   const blobUrl = URL.createObjectURL(blob);
   try {
-    return await factory.create(blobUrl, options);
+    return await factory.create(blobUrl, options as OptionsAsGiven<Options>);
   } catch (err) {
     console.warn('[DocCloak] The model did not load from an object URL; reading it in slices instead:', err);
   } finally {
@@ -215,7 +223,7 @@ export async function sessionFromModelBlob<Session, Options>(
     URL.revokeObjectURL(blobUrl);
   }
   // Straight to the slices: a whole read fails where the object URL failed.
-  return factory.create(await readInSlices(blob), options);
+  return factory.create(await readInSlices(blob), options as OptionsAsGiven<Options>);
 }
 
 /**
