@@ -51,6 +51,7 @@ import {
   writeXmlPart,
   scrubDocPropsParts,
   normalizeZipEntries,
+  generatePackageBlob,
   removePackageThumbnail,
   scrubExternalRelTargets,
   replaceSensitiveValues,
@@ -960,8 +961,7 @@ export async function writeAnonymizedXlsxWithReport(
 
   // Container normalisation (T179): fixed entry dates, no comments.
   normalizeZipEntries(extraction.zip);
-  const blob = await extraction.zip.generateAsync({
-    type: 'blob',
+  const blob = await generatePackageBlob(extraction.zip, {
     mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
     comment: '',
   });

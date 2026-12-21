@@ -9,7 +9,7 @@
  * code paths use these helpers.
  */
 
-import type JSZip from 'jszip';
+import JSZip from 'jszip';
 import type { ValueReplacement } from '../docx.ts';
 
 // ---------------------------------------------------------------------------
@@ -380,9 +380,10 @@ export const ZIP_ENTRY_DATE = new Date(Date.UTC(1980, 0, 1));
  * with "now", which fingerprints both the source file and the parts DocCloak
  * touched; entry and archive comments are copied through verbatim.
  *
- * generateAsync must still receive { comment: '' }; JSZip falls back to the
- * loaded archive comment when the option is empty, which is why the archive
- * comment is cleared on the instance here as well.
+ * The archive comment is cleared on the instance as well: JSZip's own
+ * generateAsync falls back to the loaded archive comment when its comment
+ * option is empty. generatePackageBlob does not: with { comment: '' } it
+ * writes none.
  */
 export function normalizeZipEntries(zip: JSZip): void {
   for (const entry of Object.values(zip.files)) {
@@ -390,6 +391,81 @@ export function normalizeZipEntries(zip: JSZip): void {
     entry.comment = '';
   }
   (zip as unknown as { comment: string | null }).comment = '';
+}
+
+/**
+ * zlib level of the file entries in an exported package: 6, the zlib
+ * default and what common zip tools write.
+ */
+export const PACKAGE_DEFLATE_LEVEL = 6;
+
+/** Options for generatePackageBlob. */
+export interface PackageBlobOptions {
+  /** MIME type of the returned Blob. */
+  mimeType: string;
+  /**
+   * Archive comment. Omitted: the comment of the loaded archive is kept
+   * (the restore direction). An empty string writes no comment.
+   */
+  comment?: string;
+}
+
+/**
+ * Generate the exported package with its file entries written with DEFLATE
+ * (JSZip keeps an entry without content, a folder or an empty file, as a
+ * STORE entry of zero bytes).
+ *
+ * JSZip writes with STORE unless told otherwise, which made an export many
+ * times larger than its source (a 39 KB document came out as 815 KB). The
+ * compression option of generateAsync alone is not used: for an entry that
+ * is DEFLATE in the source and that the writer did not rewrite, JSZip then
+ * copies the compressed bytes straight from the source file. They are never
+ * inflated on that path, so bytes that follow the end of the DEFLATE stream
+ * inside the entry would reach the export unseen, and the declared size of
+ * the entry would no longer be checked.
+ *
+ * So the archive is built anew: each entry is inflated (JSZip checks the
+ * inflated length against the declared size and rejects on a mismatch) and
+ * added to an empty archive under the same name, in the same order, with
+ * the same date, comment and attributes. Nothing but inflated content
+ * reaches the output, and the unpacked content of every entry is what the
+ * STORE output held.
+ *
+ * The entries are the ones zip.forEach gives, which is what JSZip's own
+ * generator writes and what the unpacked-size guard counts. zip.files can
+ * hold one more: an entry whose name resolves to the empty string ("." or
+ * "a/.."). It was never written and must not be inflated here, where no
+ * guard has seen its size.
+ */
+export async function generatePackageBlob(zip: JSZip, options: PackageBlobOptions): Promise<Blob> {
+  const entries: Array<{ name: string; entry: JSZip.JSZipObject }> = [];
+  zip.forEach((name, entry) => {
+    entries.push({ name, entry });
+  });
+  const out = new JSZip();
+  for (const { name, entry } of entries) {
+    const attributes = {
+      date: entry.date,
+      comment: entry.comment,
+      unixPermissions: entry.unixPermissions,
+      dosPermissions: entry.dosPermissions,
+      // JSZip would otherwise add a folder entry for every parent path.
+      createFolders: false,
+    };
+    if (entry.dir) {
+      out.file(name, null, { ...attributes, dir: true });
+    } else {
+      out.file(name, await entry.async('uint8array'), { ...attributes, binary: true });
+    }
+  }
+  const loadedComment = (zip as unknown as { comment?: string | null }).comment;
+  return out.generateAsync({
+    type: 'blob',
+    mimeType: options.mimeType,
+    comment: options.comment ?? loadedComment ?? '',
+    compression: 'DEFLATE',
+    compressionOptions: { level: PACKAGE_DEFLATE_LEVEL },
+  });
 }
 
 /**
