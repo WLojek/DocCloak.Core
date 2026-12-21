@@ -6,6 +6,17 @@ project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.18.3] - 2026-12-21
+
+Two fixes that users reported: models load in Safari 27.3 again
+(found by [@pommedeterresautee](https://github.com/pommedeterresautee), who
+also fixed the first part), and an exported DOCX or XLSX is no longer many
+times larger than its source (reported by
+[@BiGHeaDMaX](https://github.com/BiGHeaDMaX)). A browser without Safari's
+limit loads its model exactly as in 0.18.2. Nothing a 0.18.2 host uses was
+changed; a host that writes model blobs to Cache Storage itself should read
+"Added".
+
 ### Fixed
 
 - **Models above 100 MiB did not load in Safari 27.3**
@@ -40,7 +51,9 @@ project follows [Semantic Versioning](https://semver.org/).
   DEFLATE stream would reach the export, and its declared size would not
   be checked. An entry whose declared size is wrong is still refused, and
   a STORE entry with a wrong declared size is now refused too (it was
-  copied with the wrong size in its header).
+  copied with the wrong size in its header). As before, an entry that
+  declares 0 bytes is read as empty and written empty, whatever follows
+  its header.
 
 ### Added
 
