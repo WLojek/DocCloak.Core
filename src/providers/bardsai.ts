@@ -24,7 +24,7 @@ import type { DetectedEntity, DetectionProvider, EntityType, ProgressCallback } 
 import { throwIfAborted } from '../types.ts';
 import type { CoreEnv } from '../env.ts';
 import type { ModelLoaderEnv, ModelVerification, TokenizerFiles } from '../model-loader.ts';
-import { evictModelFromCache, fetchModelBlob, loadPinnedTokenizer } from '../model-loader.ts';
+import { evictModelFromCache, fetchModelBlob, loadPinnedTokenizer, sessionFromModelBlob } from '../model-loader.ts';
 
 // ── Model config ──────────────────────────────────────────
 // Supply-chain pinning (T116): the model is fetched from an immutable
@@ -236,15 +236,9 @@ export class BardsaiProvider implements DetectionProvider {
       }
       const [modelBlob] = await Promise.all(tasks) as [Blob];
 
-      const blobUrl = URL.createObjectURL(modelBlob);
-      try {
-        this.session = await ort.InferenceSession.create(blobUrl, {
-          executionProviders: ['wasm'],
-        });
-      } finally {
-        // ONNX Runtime has already read the data into the WASM heap
-        URL.revokeObjectURL(blobUrl);
-      }
+      this.session = await sessionFromModelBlob(modelBlob, ort.InferenceSession, {
+        executionProviders: ['wasm'],
+      });
 
       console.info(`[DocCloak] Model loaded: ${this._name} | inputs: [${this.session.inputNames.join(', ')}] | outputs: [${this.session.outputNames.join(', ')}]`);
 

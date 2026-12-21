@@ -143,14 +143,102 @@ export function modelResponse(blob: Blob): Response {
   return new Response(body, { headers: blob.type ? { 'Content-Type': blob.type } : undefined });
 }
 
+const SLICE_BYTES = 8 * 1024 * 1024;
+
+/** The bytes of a blob, read one slice at a time into a single buffer of the final size. */
+async function readInSlices(blob: Blob): Promise<Uint8Array<ArrayBuffer>> {
+  const bytes = new Uint8Array(blob.size);
+  for (let offset = 0; offset < blob.size; offset += SLICE_BYTES) {
+    const part = new Uint8Array(await blob.slice(offset, offset + SLICE_BYTES).arrayBuffer());
+    if (part.byteLength !== Math.min(SLICE_BYTES, blob.size - offset)) {
+      throw new Error(`Model read returned ${part.byteLength} bytes at offset ${offset} of ${blob.size}`);
+    }
+    bytes.set(part, offset);
+  }
+  return bytes;
+}
+
+/**
+ * The bytes of a model file for ONNX Runtime: read whole, and one slice at
+ * a time if the whole read fails.
+ *
+ * Safari 27.3 (WebKit 626) fails any whole read of an in-memory or Cache
+ * Storage blob above 100 MiB: `blob.arrayBuffer()`, a `fetch` of its object
+ * URL (what ONNX Runtime does with a URL) and the `arrayBuffer()` ONNX
+ * Runtime calls on a Blob passed as external data. Slices stay far below
+ * that limit.
+ *
+ * The whole read stays the first attempt so that every browser where it
+ * works loads exactly as before: in Chromium 161 the slices left up to one
+ * model size of garbage at the peak (GLiNER2 okasi in the app: 2.6 GB
+ * whole, up to 3.1 GB in slices).
+ */
+export async function readModelBytes(blob: Blob): Promise<Uint8Array<ArrayBuffer>> {
+  try {
+    return new Uint8Array(await blob.arrayBuffer());
+  } catch (err) {
+    if (blob.size <= SLICE_BYTES) throw err;
+    console.warn('[DocCloak] The model could not be read in one piece; reading it in slices instead:', err);
+  }
+  return readInSlices(blob);
+}
+
+/** The two ways `ort.InferenceSession` takes a model that sessionFromModelBlob uses. */
+export interface ModelSessionFactory<Session, Options> {
+  create(uri: string, options?: Options): Promise<Session>;
+  create(buffer: Uint8Array, options?: Options): Promise<Session>;
+}
+
+/**
+ * Creates an ONNX Runtime session from a model blob: from an object URL
+ * first, from the bytes read in slices if that fails.
+ *
+ * The object URL stays the first attempt so that every browser where it
+ * works loads exactly as before. Neither way is cheaper everywhere: with a
+ * 309 MB model the peak was one model size lower with the URL in Firefox
+ * 162 and about 0.2 GB lower with bytes in Chromium 161. Safari 27.3 fails
+ * the fetch of an object URL above 100 MiB (see readModelBytes), and that
+ * is what the second attempt is for. If it fails too, its error is thrown.
+ */
+export async function sessionFromModelBlob<Session, Options>(
+  blob: Blob,
+  factory: ModelSessionFactory<Session, NoInfer<Options>>,
+  options: Options,
+): Promise<Session> {
+  const blobUrl = URL.createObjectURL(blob);
+  try {
+    return await factory.create(blobUrl, options);
+  } catch (err) {
+    console.warn('[DocCloak] The model did not load from an object URL; reading it in slices instead:', err);
+  } finally {
+    // Either ONNX Runtime has read the data into the WASM heap, or it never will from this URL.
+    URL.revokeObjectURL(blobUrl);
+  }
+  // Straight to the slices: a whole read fails where the object URL failed.
+  return factory.create(await readInSlices(blob), options);
+}
+
 /**
  * SHA-256 of a blob as lowercase hex. WebCrypto has no streaming digest,
  * so the blob is hashed as one contiguous buffer: peak cost is one extra
  * transient copy of the model, released before ONNX Runtime allocates its
  * own copy.
+ *
+ * The buffer comes from a whole read, and from modelResponse (slices) when
+ * that fails, which it does in Safari 27.3 above 100 MiB. The whole read
+ * stays first so that a browser without the limit does what it always did:
+ * in Chromium 161 the buffer built from slices was more often still held
+ * when the session was created (GLiNER2 yethdev in the app: 3.4 GB most
+ * times with the whole read, 3.8 GB every time with the slices).
  */
 async function sha256Hex(blob: Blob): Promise<string> {
-  const buffer = await modelResponse(blob).arrayBuffer();
+  let buffer: ArrayBuffer;
+  try {
+    buffer = await blob.arrayBuffer();
+  } catch (err) {
+    if (blob.size <= SLICE_BYTES) throw err;
+    buffer = await modelResponse(blob).arrayBuffer();
+  }
   const digest = await crypto.subtle.digest('SHA-256', buffer);
   return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
 }

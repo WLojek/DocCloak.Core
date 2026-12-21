@@ -49,7 +49,7 @@ import type { DetectedEntity, DetectionProvider, EntityType, ProgressCallback } 
 import { throwIfAborted } from '../types.ts';
 import type { CoreEnv } from '../env.ts';
 import type { ModelLoaderEnv, ModelVerification, TokenizerFiles, TokenizerFileSpec } from '../model-loader.ts';
-import { fetchModelBlob, loadPinnedTokenizer } from '../model-loader.ts';
+import { fetchModelBlob, loadPinnedTokenizer, readModelBytes } from '../model-loader.ts';
 import { LABEL_TO_ENTITY_TYPE } from './bardsai.ts';
 import { WebGpuUnavailableError } from './openai-privacy-filter.ts';
 
@@ -403,7 +403,7 @@ export class BardsaiV2Provider implements DetectionProvider {
       const meta: number[] = Array.from(this.tokenizer.encode(META, { add_special_tokens: false }) as ArrayLike<number>);
       if (meta.length !== 1) throw new Error('BardS.ai v2: the tokenizer has no single "▁" token');
       this.metaId = meta[0];
-      const bytes = new Uint8Array(await modelBlob.arrayBuffer());
+      const bytes = await readModelBytes(modelBlob);
       this.session = await ort.InferenceSession.create(bytes, { executionProviders: [this.executionProvider] });
       console.info(`[DocCloak] Model loaded: ${this.name} (${this.executionProvider}) | inputs: [${this.session.inputNames.join(', ')}] | outputs: [${this.session.outputNames.join(', ')}]`);
       this.loading = false;

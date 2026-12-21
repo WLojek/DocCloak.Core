@@ -17,6 +17,8 @@ export const CORE_PACKAGE_NAME = '@doccloak/core';
 export {
   fetchModelBlob,
   modelResponse,
+  readModelBytes,
+  sessionFromModelBlob,
   evictModelFromCache,
   retryAsync,
   ModelIntegrityError,

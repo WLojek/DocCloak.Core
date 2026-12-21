@@ -43,7 +43,7 @@ import type { DetectedEntity, DetectionProvider, EntityType, ProgressCallback } 
 import { throwIfAborted } from '../types.ts';
 import type { CoreEnv } from '../env.ts';
 import type { ModelLoaderEnv, ModelVerification, TokenizerFiles, TokenizerFileSpec } from '../model-loader.ts';
-import { fetchModelBlob, loadPinnedTokenizer } from '../model-loader.ts';
+import { fetchModelBlob, loadPinnedTokenizer, readModelBytes } from '../model-loader.ts';
 
 // ── Model config ──────────────────────────────────────────
 // Pinned 2026-11-02 (T242): main of openai/privacy-filter, last modified
@@ -453,11 +453,13 @@ export class OpenAiPrivacyFilterProvider implements DetectionProvider {
         tasks.push(loadPinnedTokenizer(this.env, OPENAI_PF_TOKENIZER_FILES, TOKENIZER_HF).then((t: unknown) => { this.tokenizer = t; }));
       }
       const [graphBlob, dataBlob] = await Promise.all(tasks) as [Blob, Blob];
-      const graphBytes = new Uint8Array(await graphBlob.arrayBuffer());
+      const graphBytes = await readModelBytes(graphBlob);
+      // The weights go in as bytes: handed a Blob, ONNX Runtime reads it whole (see readModelBytes).
+      // On WebGPU they go from these bytes straight into GPU buffers.
+      const dataBytes = await readModelBytes(dataBlob);
       this.session = await ort.InferenceSession.create(graphBytes, {
         executionProviders: [ep],
-        // On WebGPU the weights go from this Blob straight into GPU buffers.
-        externalData: [{ path: variant.dataPath, data: dataBlob }],
+        externalData: [{ path: variant.dataPath, data: dataBytes }],
       });
       this.variantId = variantId;
       console.info(`[DocCloak] Model loaded: ${MODEL_NAME} (${variantId}, ${ep}) | inputs: [${this.session.inputNames.join(', ')}] | outputs: [${this.session.outputNames.join(', ')}]`);

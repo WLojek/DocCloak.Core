@@ -2,6 +2,7 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import {
   fetchModelBlob,
   modelResponse,
+  readModelBytes,
   evictModelFromCache,
   verificationMarkerKey,
   verificationMarkerValue,
@@ -34,6 +35,70 @@ describe('modelResponse', () => {
     vi.spyOn(last, 'arrayBuffer').mockRejectedValue(new Error('read failed'));
     vi.spyOn(blob, 'slice').mockReturnValueOnce(blob.slice(0, -1)).mockReturnValueOnce(last);
     await expect(modelResponse(blob).arrayBuffer()).rejects.toThrow('read failed');
+  });
+});
+
+describe('readModelBytes', () => {
+  const SLICE = 8 * 1024 * 1024;
+  const unreadable = (): DOMException => new DOMException('The I/O read operation failed.', 'NotReadableError');
+
+  it('reads a blob whole when that works, whatever its size', async () => {
+    const input = new Uint8Array(SLICE + 5);
+    input.set([1, 2, 3], SLICE - 1);
+    const blob = new Blob([input]);
+    const slice = vi.spyOn(blob, 'slice');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const bytes = await readModelBytes(blob);
+    expect(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).equals(input)).toBe(true);
+    expect(slice).not.toHaveBeenCalled();
+    expect(warn).not.toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
+  it('reads slice by slice when the whole read fails', async () => {
+    const input = new Uint8Array(2 * SLICE + 3);
+    input.set([9, 8, 7], SLICE - 1);
+    input.set([1, 2, 3, 4], input.length - 4);
+    const blob = new Blob([input]);
+    vi.spyOn(blob, 'arrayBuffer').mockRejectedValue(unreadable());
+    vi.spyOn(blob, 'stream').mockImplementation(() => { throw new Error('full read'); });
+    const slice = vi.spyOn(blob, 'slice');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const bytes = await readModelBytes(blob);
+    expect(bytes).toBeInstanceOf(Uint8Array);
+    expect(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).equals(input)).toBe(true);
+    expect(slice.mock.calls.map(([start, end]) => (end as number) - (start as number))).toEqual([SLICE, SLICE, SLICE]);
+    expect(warn).toHaveBeenCalledTimes(1);
+    warn.mockRestore();
+  });
+
+  it('does not retry a blob that fits in one slice', async () => {
+    const blob = new Blob([new Uint8Array([5, 6, 7])]);
+    const slice = vi.spyOn(blob, 'slice');
+    expect(Array.from(await readModelBytes(blob))).toEqual([5, 6, 7]);
+    vi.spyOn(blob, 'arrayBuffer').mockRejectedValue(unreadable());
+    await expect(readModelBytes(blob)).rejects.toThrow('The I/O read operation failed.');
+    expect(slice).not.toHaveBeenCalled();
+  });
+
+  it('rejects on a failed slice instead of returning partial data', async () => {
+    const blob = new Blob([new Uint8Array(SLICE + 1)]);
+    const last = blob.slice(-1);
+    vi.spyOn(last, 'arrayBuffer').mockRejectedValue(new Error('read failed'));
+    vi.spyOn(blob, 'arrayBuffer').mockRejectedValue(unreadable());
+    vi.spyOn(blob, 'slice').mockReturnValueOnce(blob.slice(0, -1)).mockReturnValueOnce(last);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    await expect(readModelBytes(blob)).rejects.toThrow('read failed');
+    warn.mockRestore();
+  });
+
+  it('rejects when a slice comes back shorter than asked for', async () => {
+    const blob = new Blob([new Uint8Array(SLICE + 10)]);
+    vi.spyOn(blob, 'arrayBuffer').mockRejectedValue(unreadable());
+    vi.spyOn(blob, 'slice').mockReturnValueOnce(blob.slice(0, SLICE)).mockReturnValueOnce(new Blob([new Uint8Array(4)]));
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    await expect(readModelBytes(blob)).rejects.toThrow(/returned 4 bytes at offset 8388608/);
+    warn.mockRestore();
   });
 });
 

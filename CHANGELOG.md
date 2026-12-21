@@ -6,6 +6,32 @@ project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Models above 100 MiB did not load in Safari 27.3**
+  ([#10](https://github.com/WLojek/DocCloak.Core/pull/10), found and fixed
+  for the hash check and GLiNER2 yethdev by
+  [@pommedeterresautee](https://github.com/pommedeterresautee); the other
+  providers follow here). That Safari fails any whole read of an in-memory
+  or Cache Storage blob above 104,857,600 bytes: `blob.arrayBuffer()`, a
+  `fetch` of its object URL, `new Response(blob)`. The download and the
+  hash passed and the model then failed with "The I/O read operation
+  failed" or "Load failed". The SHA-256 check and every provider now read
+  the file the way they did (a whole read; an object URL for the session
+  of GLiNER Small, GLiNER Base and BardS.ai) and read it in 8 MiB slices
+  when that fails, so a browser without the limit loads exactly as before.
+  The external weights of GLiNER2 and OpenAI Privacy Filter go to ONNX
+  Runtime as bytes, not as a Blob it would read whole.
+
+### Added
+
+- `modelResponse(blob)`, `readModelBytes(blob)` and
+  `sessionFromModelBlob(blob, factory, options)` are exported. A host that
+  writes model blobs to Cache Storage with `cache.put(url, new
+  Response(blob))` needs a second attempt with `modelResponse(blob)`:
+  without it the write fails in Safari 27.3 and the model is downloaded on
+  every start.
+
 ## [0.18.2] - 2026-12-18
 
 One fix for PDFs that mix real text with scanned pictures, contributed by
